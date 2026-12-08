@@ -37,7 +37,7 @@ class BaseAttention(nn.Module, ABC):
 # ----------------------------------------------
 
 
-class DeepseekSparseAttention(BaseAttention):
+class DSA(BaseAttention):
     def __init__(self,
                 d_model,
                 n_heads,
@@ -77,8 +77,12 @@ class DeepseekSparseAttention(BaseAttention):
 
         # norm layer
         self.rms_norm = nn.RMSNorm(rank)
+
+        # indexer
+        self.qi_up = nn.Linear(rank, d_model)
         self.ki_up = nn.Linear(rank, self.hk_dim)
         self.w = nn.Linear(d_model, self.n_heads)
+
         # topk
         self.topk = topk
 
@@ -91,13 +95,16 @@ class DeepseekSparseAttention(BaseAttention):
             bs = x.shape[0]
             c_q = self.rms_norm(self.q_down(x))
             c_k = self.rms_norm(self.kv_down(x))
+
             qi = self.qi_up(c_q).view(bs, -1, self.n_heads, self.hk_dim)
             qi_nope, qi_rope = torch.split(qi, [self.hn_dim, self.hr_dim], -1)
             qi = torch.concat([qi_nope, self.rope(qi_rope)], dim=-1) # (bs, seq_len, n, hk_dim)
+
             ki = self.ki_up(c_k)
             ki_nope, ki_rope = torch.split(ki, [self.hn_dim, self.hr_dim], -1)
             ki = torch.concat([ki_nope, self.rope(ki_rope)], dim=-1) # (bs, seq_len, d_model)
-            i_logits = torch.einsum("blnk,btd->blnt", qi, ki) # (bs, seq_len, n_heads, seq_len)
+
+            i_logits = torch.einsum("blnk,btk->blnt", qi, ki) # (bs, seq_len, n_heads, seq_len)
             weights = self.w(x) # (bs, seq_len, n_heads)
             i_score = (weights * F.relu(i_logits)).sum(dim=2)
             return i_score  # (bs, seq_len, seq_len)
@@ -105,17 +112,25 @@ class DeepseekSparseAttention(BaseAttention):
     def _topk_select(self, i_score,):
         return i_score.topk(self.topk, dim=-1)[1]
 
-    def _scale_product_attention(self, q, k, v, mask, dropout: bool = True):
+    def _scale_product_attention(self, q, k, v, mask, topk_idx, dropout: bool = True):
         """
         Args:
             q(torch.tensor): shape of q is (bs, seq_len, n_heads, hk_dim)
         """
         score = torch.einsum("blnk,btnk->bnlt", q, k) / (math.sqrt(self.hn_dim + self.hr_dim))
+
+        idx_mask = torch.full((q.shape[0], q.shape[1], k.shape[1]),
+                              float("-inf"))
+        idx_mask = idx_mask.scatter_(-1, topk_idx, 0)
+        score = score + idx_mask.unsqueeze(1)
         if mask is not None:
-            score.masked_fill(mask==0, -1e9)
+            score = score + mask.unsqueeze(1)
+        
         weights = F.softmax(score, dim=-1)
+        
         if dropout:
             weights = self.dropout(weights)
+        
         out = torch.einsum("bnlt,bsnk->blnk", weights, v)
         return self.fuse(out)
 
@@ -143,14 +158,14 @@ class DeepseekSparseAttention(BaseAttention):
         if mask is not None:
             i_score = i_score + mask
         topk_idx = self._topk_select(i_score)
-        out = self._scale_product_attention(q, k, v, mask)
+        out = self._scale_product_attention(q, k, v, mask, topk_idx)
         return out.reshape(bs, -1, self.d_model)
 
     
 def test_dsa():
     bs, seq_len, d_model = 1, 32, 128
     x = torch.randn((bs, seq_len, d_model))
-    dsa = DeepseekSparseAttention(d_model=d_model, n_heads=4, rank=16,
+    dsa = DSA(d_model=d_model, n_heads=4, rank=16,
                                 rope_dim=32, nope_dim=96)
     out = dsa(x)
     logger.success('it works')
